@@ -1,0 +1,47 @@
+# Copyright (c) 2026, The Authors
+# All rights reserved.
+#
+# This software is part of a blind review submission and is provided
+# solely for review purposes, including reproducing the results of the
+# submission. It may not be copied, modified, or distributed without
+# the explicit permission of the authors.
+CC=gcc
+TARGET=ptr_chase
+TARGET_ARRAYGEN=arraygen
+
+# Architectural details
+cache_line_size = {{CACHE_LINE_SIZE_VALUE}}
+
+# Benchmark configuration
+array_size = {{ARRAY_SIZE_VALUE}}
+instructions = {{INSTRUCTIONS_VALUE}}
+iterations = {{ITERATIONS_VALUE}}
+burst_iterations = {{BURST_ITERS_VALUE}}
+
+# Compute derived parameters
+array_elems:=$(shell echo $$(( $(array_size) / $(cache_line_size) )))
+active_array_elems:={{ACTIVE_ARRAY_ELEMS_VALUE}}
+loop_instr:=$(shell echo $$(( $(instructions) / $(iterations) )))
+
+all: $(TARGET) array
+
+$(TARGET): ptr_chase.c loop.h
+	$(CC) -O0 -pthread -DARRAY_ELEMS=$(array_elems) -DACTIVE_ARRAY_ELEMS=$(active_array_elems) -DITERS=$(iterations) -DBURST_ITERS=$(burst_iterations) -DLOOP_ACCESSES=$(loop_instr) -DCACHE_LINE=$(cache_line_size) -o $(TARGET) ptr_chase.c
+
+loop.h: loop_template.h
+	awk '{for(i=0; i<${loop_instr}; i++)print}' loop_template.h > loop.h
+
+$(TARGET_ARRAYGEN): arraygen.c
+	$(CC) -O3 -DARRAY_ELEMS=$(array_elems) -DACTIVE_ARRAY_ELEMS=$(active_array_elems) -DCACHE_LINE=$(cache_line_size) -o $(TARGET_ARRAYGEN) arraygen.c
+
+array: $(TARGET_ARRAYGEN)
+	./$(TARGET_ARRAYGEN)
+
+clean:
+	rm -f $(TARGET) $(TARGET_ARRAYGEN)
+	rm -f loop.h
+
+fullclean: clean
+	rm -f array.dat
+
+.PHONY: all array clean fullclean

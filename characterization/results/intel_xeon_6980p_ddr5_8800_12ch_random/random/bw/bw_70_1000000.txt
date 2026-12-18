@@ -1,0 +1,24 @@
+
+ Performance counter stats for system wide:
+
+S0           7                  1045002      unc_m_cas_count_sch0.rd
+S0           7                  815627      unc_m_cas_count_sch0.wr
+
+       0.101984293 seconds time elapsed
+
+
+ Performance counter stats for system wide:
+
+S0           5                  1051565      unc_m_cas_count_sch0.rd
+S0           5                  776597      unc_m_cas_count_sch0.wr
+
+       0.102046102 seconds time elapsed
+
+
+ Performance counter stats for system wide:
+
+S0           7                  3218390      unc_m_cas_count_sch0.rd
+S0           7                  2468729      unc_m_cas_count_sch0.wr
+
+       0.305925727 seconds time elapsed
+

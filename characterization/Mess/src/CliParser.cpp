@@ -1,0 +1,588 @@
+/*
+ * Copyright (c) 2026, The Authors
+ * All rights reserved.
+ *
+ * This software is part of a blind review submission and is provided
+ * solely for review purposes, including reproducing the results of the
+ * submission. It may not be copied, modified, or distributed without
+ * the explicit permission of the authors.
+ */
+
+#include "CliParser.h"
+#include "architecture/BandwidthCounterStrategy.h"
+#include "platform/Sys.h"
+#include "utils/StringUtils.h"
+#include <iostream>
+#include <sstream>
+#include <algorithm>
+#include <getopt.h>
+#include <cstdlib>
+#include <iomanip>
+#include <cmath>
+#include <cctype>
+#include <limits>
+
+namespace {
+template<class Config>
+bool parse_gpu_workload(const std::string& value, Config& config) {
+    std::istringstream input(value);
+    std::string granularity, loads, stores, extra;
+    if (!std::getline(input, granularity, ':') || !std::getline(input, loads, ':') ||
+        value.empty() || value.back() == ':') return false;
+    if (granularity != "line" && granularity != "sector") return false;
+    if (loads != "dependent" && loads != "independent") return false;
+    if (std::getline(input, stores, ':') &&
+        (stores != "full" || granularity != "sector" || std::getline(input, extra, ':'))) return false;
+    config.granularity = granularity == "line" ? GpuAccessGranularity::LINE : GpuAccessGranularity::SECTOR;
+    config.dependent_loads = loads == "dependent";
+    config.full_sector_stores = stores == "full";
+    return true;
+}
+}
+
+void CLIParser::display_configuration(const BenchmarkConfig& config, bool perf_accessible, int paranoid_level, bool tlb_ok, double tlb_latency_ns) const {
+    if (config.verbosity < 1) {
+        return;
+    }
+
+    if (config.verbosity >= 2) {
+        std::cout << "\n=== Configuration ===" << std::endl;
+        std::cout << "Performance counter access: " << (perf_accessible ? "OK" : "KO") 
+                  << " (paranoid: " << paranoid_level << ")" << std::endl;
+        
+        if (tlb_ok) {
+            std::cout << "TLB hit latency: " << tlb_latency_ns << " ns" << std::endl;
+        } else {
+            std::cout << "! TLB measurement failed, using default values" << std::endl;
+        }
+
+#if defined(_WIN32)
+        if (platform::large_pages_available()) {
+            std::cout << "Huge pages: enabled" << std::endl;
+        }
+#endif
+    }else{
+        std::cout << "\n";
+    }
+    
+    if (config.verbosity >= 2) {
+        std::cout << "\n=== Settings used ===" << std::endl;
+        std::cout << "Mode: " << "Custom configuration" << std::endl;
+        
+        std::cout << "Load ratios (%): ";
+        for (size_t i = 0; i < config.ratios_pct.size(); ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << config.ratios_pct[i] << "%";
+        }
+        std::cout << std::endl;
+        
+        std::cout << "Pause values: ";
+        if (config.pauses.empty()) {
+            if (config.adaptive_point_count > 0) {
+                std::cout << "(adaptive, point-count=" << config.adaptive_point_count << ")" << std::endl;
+            } else {
+                std::cout << "(adaptive, tier=" << config.adaptive_tier << ")" << std::endl;
+            }
+        } else {
+            std::cout << config.pauses.size() << " values (" << string_utils::join(config.pauses, ", ") << ")" << std::endl;
+        }
+                
+        std::cout << "Latency measurement: " << (config.instruction_sampling ? "Instruction Sampling (PEBS/SPE)" : "Pointer Chasing") << std::endl;
+        
+        std::cout << "Point repetitions: " << config.point_reps << std::endl;
+        std::cout << "Profile mode: " << (config.profile_output ? "enabled" : "disabled") << std::endl;
+        
+        std::cout << "Verbosity level: " << config.verbosity << std::endl;
+    }
+    
+}
+
+CLIParser::CLIParser() {
+    specs_ = {
+        {"r", "ratio", true, "X[,X...]", "read/write ratios in percent; comma-separated list (GPU: whole percentages)"},
+        {"", "gpu", false, "", "run the NVIDIA GPU bandwidth/latency benchmark"},
+        {"", "gpu-seq", true, "POLICY", "GPU Sequential workload: line|sector:dependent|independent[:full] (default: line:dependent)"},
+        {"", "gpu-rand", true, "POLICY", "GPU Random workload: line|sector:dependent|independent[:full] (default: sector:independent)"},
+        {"", "dry-run", false, "", "detect system and print configuration without running benchmark"},
+        {"", "no-profile", false, "", "discard measurement files after the run (saved by default)"},
+        {"", "folder", true, "DIR", "root output folder (default: measuring)"},
+        {"v", "verbose", true, "N", "verbosity level (0-4, default: 1); also -v N or -vN"},
+        {"", "flex", true, "[LIST]", "CPU cores or GPU SMs running MultiSequential traffic; the rest run Random (e.g. 4, 1,2,3 or 1-4); without a value, run every split"},
+        {"", "multiseq", false, "", "only run MultiSequential traffic generator"},
+        {"", "random", false, "", "only run Random traffic generator"},
+        {"", "version", false, "", "print version and exit"},
+        {"h", "help", false, "", "print this help and exit"},
+        {"", "pause", true, "X[,X...]", "pause values; comma-separated list"},
+        {"", "tier", true, "TIER", "adaptive pause discovery preset: lite (15 points), standard (50, default), detailed (200)"},
+        {"", "point-count", true, "N", "custom adaptive point budget override; incompatible with --tier and --pause"},
+#if defined(_WIN32)
+        {"", "measurer", true, "TYPE", "bandwidth measurement tool: cupti (GPU); auto, imc (Intel), uprof (AMD), vtune (default: auto)"},
+#else
+        {"", "measurer", true, "TYPE", "bandwidth measurement tool: cupti (GPU); auto, perf, likwid, vtune, pcm, ioreport (default: auto; Apple Silicon auto-selects ioreport)"},
+#endif
+        {"", "repetitions", true, "N", "number of point repetitions (default: 3)"},
+        {"", "total-cores", true, "N", "CPU only: number of cores to run TrafficGen workers on (default: TOTAL_CORES-1)"},
+        {"", "cores", true, "LIST", "CPU only: comma-separated list of specific cores to use (e.g. 0,1,2). Incompatible with --total-cores"},
+#if !defined(__APPLE__) && !defined(_WIN32)
+        {"", "bind", true, "LIST", "CPU only: comma-separated list of NUMA nodes to bind memory to (e.g. 0,1)"},
+#endif
+        {"", "persistent-trafficgen", false, "", "keep TrafficGen alive across repetitions for the same point (alias: --persistent-traffic-gen; always enabled on GPU)"},
+#if defined(_WIN32)
+        {"", "inst-lat", false, "", "hardware instruction sampling (not available on Windows)"},
+#elif !defined(__APPLE__)
+        {"", "inst-lat", false, "", "use hardware instruction sampling (PEBS/SPE) for latency instead of pointer chasing"},
+#endif
+#if defined(_WIN32)
+        {"", "power", true, "[SOURCES]", "power measurement (not available on Windows)"},
+#elif !defined(__APPLE__)
+        {"", "power", true, "[SOURCES]", "CPU only: enable power measurement (optional: cpu,mem,sys comma-separated)"},
+#endif
+#if defined(_WIN32)
+        {"", "add-counters", true, "COUNTERS", "extra counters (not available on Windows)"}
+#elif !defined(__APPLE__)
+        {"", "add-counters", true, "COUNTERS", "comma-separated extra counters alongside BW (GPU: exact CUPTI metric names, or legacy metric/event names)"}
+#endif
+    };
+}
+
+/**
+ * @brief Parses command-line arguments and populates the BenchmarkConfig object.
+ * 
+ * This method iterates through all provided `argv` arguments, matching them against
+ * expected flags (e.g., `--size`, `--ratio`, `--bind`). It handles parsing complex lists 
+ * (like comma-separated CPU cores for `--bind`) and validates the logical consistency 
+ * of the provided arguments (e.g., ensuring mutually exclusive flags are not used together).
+ * 
+ * If an invalid argument or malformed value is encountered, it outputs an error message 
+ * to stderr and returns `false`, halting the execution.
+ * 
+ * @param argc The number of command-line arguments.
+ * @param argv The array of command-line argument strings.
+ * @param config The BenchmarkConfig object to populate with parsed values.
+ * @return bool True if all arguments were parsed and validated successfully, false otherwise.
+ */
+bool CLIParser::parse(int argc, char** argv, BenchmarkConfig& config) {
+    if (argc == 1) {
+        config.ratios_pct.clear();
+        for (int ratio = 100; ratio >= 0; ratio -= 2) {
+            config.ratios_pct.push_back(static_cast<double>(ratio));
+        }
+        
+        config.verbosity = 1;
+        
+        return true;
+    }
+    
+    bool multisequential_flag_seen = false;
+    bool random_flag_seen = false;
+    bool flex_flag_seen = false;
+    bool gpu_workload_flag_seen = false;
+    bool total_cores_flag_seen = false;
+    bool explicit_cores_flag_seen = false;
+    bool repetitions_flag_seen = false;
+    bool tier_flag_seen = false;
+    bool point_count_flag_seen = false;
+    bool gpu_flag_seen = false;
+
+    auto set_verbosity = [&](const std::string& value) {
+        config.verbosity = std::stoi(value);
+        if (config.verbosity < 0 || config.verbosity > 4) { std::cerr << "error: verbosity must be between 0 and 4" << std::endl; return false; }
+        return true;
+    };
+    auto apply_flex_value = [&](const std::string& value) {
+        if (!parse_flex_splits(value, config.flex_splits)) {
+            std::cerr << "error: invalid --flex value (expected non-negative values, e.g. 4, 1,2,3 or 1-4)" << std::endl;
+            return false;
+        }
+        config.flex_cores = config.flex_splits.front();
+        config.flex_all = false;
+        return true;
+    };
+
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        
+        if (arg == "--version") {
+            config.show_version = true;
+        } else if (arg == "--help" || arg == "-h") {
+            config.show_help = true;
+        } else if (arg == "-r") {
+            if (i + 1 >= argc) { std::cerr << "error: -r requires an argument" << std::endl; return false; }
+            if (!parse_ratios(argv[++i], config.ratios_pct)) { std::cerr << "error: invalid ratio list '" << argv[i] << "'" << std::endl; return false; }
+        } else if (arg.find("--ratio=") == 0) {
+            std::string value = arg.substr(8);
+            if (!parse_ratios(value.c_str(), config.ratios_pct)) { std::cerr << "error: invalid ratio '" << value << "'" << std::endl; return false; }
+        } else if (arg.find("--pause=") == 0) {
+            std::string value = arg.substr(8);
+            if (!parse_pauses(value.c_str(), config.pauses)) { std::cerr << "error: invalid pause '" << value << "'" << std::endl; return false; }
+        } else if (arg.find("--tier=") == 0) {
+            config.adaptive_tier = arg.substr(7);
+            if (config.adaptive_tier != "lite" && config.adaptive_tier != "standard" && config.adaptive_tier != "detailed") {
+                std::cerr << "error: invalid tier '" << config.adaptive_tier << "' (valid: lite, standard, detailed)" << std::endl;
+                return false;
+            }
+            tier_flag_seen = true;
+        } else if (arg.find("--point-count=") == 0) {
+            std::string value = arg.substr(14);
+            config.adaptive_point_count = std::stoi(value);
+            if (config.adaptive_point_count < 1) {
+                std::cerr << "error: point-count must be >= 1" << std::endl;
+                return false;
+            }
+            point_count_flag_seen = true;
+        } else if (arg == "--no-profile") {
+            config.profile_output = false;
+
+        } else if (arg == "--dry-run") {
+            config.dry_run = true;
+        } else if (arg == "--likwid") {
+            std::cerr << "error: --likwid is deprecated. Use --measurer=likwid instead." << std::endl;
+            return false;
+        } else if (arg.find("--measurer=") == 0) {
+            config.measurer = arg.substr(11);
+        } else if (arg == "--multiseq") {
+            multisequential_flag_seen = true;
+        } else if (arg == "--random") {
+            random_flag_seen = true;
+        } else if (arg == "--flex") {
+            const bool flex_has_value = i + 1 < argc &&
+                (std::isdigit(static_cast<unsigned char>(argv[i + 1][0])) ||
+                 (argv[i + 1][0] == '-' && std::isdigit(static_cast<unsigned char>(argv[i + 1][1]))));
+            if (flex_has_value) {
+                if (!apply_flex_value(argv[++i])) return false;
+            } else {
+                config.flex_all = true;
+            }
+            flex_flag_seen = true;
+        } else if (arg.find("--flex=") == 0) {
+            if (!apply_flex_value(arg.substr(7))) return false;
+            flex_flag_seen = true;
+        } else if (arg.find("--gpu-seq=") == 0) {
+            if (!parse_gpu_workload(arg.substr(10), config.gpu_multiseq)) {
+                std::cerr << "error: --gpu-seq expects line|sector:dependent|independent[:full] (full requires sector)\n";
+                return false;
+            }
+            gpu_workload_flag_seen = true;
+        } else if (arg.find("--gpu-rand=") == 0) {
+            if (!parse_gpu_workload(arg.substr(11), config.gpu_random)) {
+                std::cerr << "error: --gpu-rand expects line|sector:dependent|independent[:full] (full requires sector)\n";
+                return false;
+            }
+            gpu_workload_flag_seen = true;
+        } else if (arg == "--gpu") {
+            gpu_flag_seen = true;
+#ifdef __APPLE__
+        } else if (arg == "--inst-lat" ||
+                   arg.find("--bind=") == 0 ||
+                   arg.find("--add-counters=") == 0
+                   || arg == "--power" || arg.find("--power=") == 0
+                   ) {
+            std::string flag = arg.substr(0, arg.find('='));
+            std::cerr << "error: " << flag << " is not available for macOS (yet)." << std::endl;
+            return false;
+#endif
+        } else if (arg == "--inst-lat") {
+            config.instruction_sampling = true;
+        } else if (arg == "--persistent-trafficgen" || arg == "--persistent-traffic-gen") {
+            config.persistent_traffic_gen = true;
+        } else if (arg.find("--bind=") == 0) {
+            std::string value = arg.substr(7);
+            if (!parse_bind(value, config.memory_bind_nodes)) {
+                std::cerr << "error: invalid bind mode '" << value << "' (expected NUMA node id or list)" << std::endl;
+                return false;
+            }
+        } else if (arg == "-v") {
+            if (i + 1 >= argc) { std::cerr << "error: -v requires an argument" << std::endl; return false; }
+            if (!set_verbosity(argv[++i])) return false;
+        } else if (arg.find("--verbose=") == 0) {
+            if (!set_verbosity(arg.substr(10))) return false;
+        } else if (arg.find("-v") == 0 && arg.length() > 2) {
+            if (!set_verbosity(arg.substr(2))) return false;
+        } else if (arg.find("--repetitions=") == 0) {
+            std::string value = arg.substr(14);
+            config.point_reps = std::stoi(value);
+            if (config.point_reps < 1) { std::cerr << "error: repetitions must be >= 1" << std::endl; return false; }
+            repetitions_flag_seen = true;
+        } else if (arg.find("--total-cores=") == 0) {
+            std::string value = arg.substr(14);
+            int c = std::stoi(value);
+            if (c < 1 || c > 4096) { std::cerr << "error: total-cores must be between 1 and 4096" << std::endl; return false; }
+            config.traffic_gen_cores = c;
+            total_cores_flag_seen = true;
+        } else if (arg.find("--cores=") == 0) {
+            std::string value = arg.substr(8);
+            if (!expand_core_list(value, config.traffic_gen_explicit_cores)) {
+                std::cerr << "error: invalid --cores value '" << value << "' (expected comma-separated cores and/or N-M ranges)" << std::endl;
+                return false;
+            }
+            config.traffic_gen_cores = config.traffic_gen_explicit_cores.size();
+            explicit_cores_flag_seen = true;
+        } else if (arg.find("--folder=") == 0) {
+            std::string value = arg.substr(9);
+            if (value.empty()) { std::cerr << "error: folder must be non-empty" << std::endl; return false; }
+            config.output_root = value;
+        } else if (arg == "--extra-perf" || arg.find("--extra-perf=") == 0) {
+            std::cerr << "error: --extra-perf is deprecated. Use --add-counters instead." << std::endl;
+            return false;
+        } else if (arg.find("--add-counters=") == 0) {
+            std::string value = arg.substr(15);
+            std::stringstream ss(value);
+            std::string segment;
+            while(std::getline(ss, segment, ',')) {
+                if (!segment.empty()) {
+                    config.add_counters.push_back(segment);
+                }
+            }
+        } else if (arg == "--power") {
+            config.power_enabled = true;
+        } else if (arg.find("--power=") == 0) {
+            config.power_enabled = true;
+            config.power_cpu = false;
+            config.power_mem = false;
+            config.power_sys = false;
+            std::string value = arg.substr(8);
+            std::stringstream pss(value);
+            std::string ptok;
+            while (std::getline(pss, ptok, ',')) {
+                if (ptok == "cpu") config.power_cpu = true;
+                else if (ptok == "mem") config.power_mem = true;
+                else if (ptok == "sys") config.power_sys = true;
+                else {
+                    std::cerr << "error: unknown power source '" << ptok << "' (valid: cpu, mem, sys)" << std::endl;
+                    return false;
+                }
+            }
+        } else {
+            std::cerr << "error: unknown option '" << arg << "'" << std::endl;
+            return false;
+        }
+    }
+    
+#if defined(_WIN32)
+    if (!config.memory_bind_nodes.empty()) {
+        std::cerr << "ERROR: --bind is not supported on Windows. Workers are CPU-pinned, "
+                     "but explicit NUMA memory placement is not implemented." << std::endl;
+        return false;
+    }
+#endif
+    if (multisequential_flag_seen || random_flag_seen || flex_flag_seen) {
+        config.generate_multiseq = multisequential_flag_seen;
+        config.generate_random = random_flag_seen;
+        config.generate_flex = flex_flag_seen;
+    } else {
+        config.generate_multiseq = true;
+        config.generate_random = true;
+        config.generate_flex = false;
+    }
+
+    if (flex_flag_seen && multisequential_flag_seen) {
+        std::cerr << "ERROR: --flex and --multiseq are mutually exclusive." << std::endl;
+        return false;
+    } else if (flex_flag_seen && random_flag_seen) {
+        std::cerr << "ERROR: --flex and --random are mutually exclusive." << std::endl;
+        return false;
+    }
+    if (gpu_workload_flag_seen && !gpu_flag_seen) {
+        std::cerr << "error: GPU workload policies require --gpu\n";
+        return false;
+    }
+    config.run_gpu = gpu_flag_seen;
+    if (config.run_gpu) {
+        if (total_cores_flag_seen || explicit_cores_flag_seen || !config.memory_bind_nodes.empty()) {
+            std::cerr << "error: --cores, --total-cores and --bind control CPU workers, not GPU execution.\n";
+            return false;
+        }
+        if (config.measurer != "auto" && config.measurer != "cupti") {
+            std::cerr << "error: GPU measurement supports --measurer=auto or --measurer=cupti.\n";
+            return false;
+        }
+        for (double ratio : config.ratios_pct) {
+            if (ratio != std::floor(ratio)) {
+                std::cerr << "error: GPU ratios must be whole percentages; fractional ratios cannot be stored separately.\n";
+                return false;
+            }
+        }
+        config.measurer = "cupti";
+    } else if (config.measurer == "cupti") {
+        std::cerr << "error: --measurer=cupti requires --gpu.\n";
+        return false;
+    }
+
+
+    if (total_cores_flag_seen && explicit_cores_flag_seen) {
+        std::cerr << "ERROR: --total-cores and --cores are mutually exclusive." << std::endl;
+        return false;
+    }
+
+    if (tier_flag_seen && point_count_flag_seen) {
+        std::cerr << "warning: --tier selects a built-in adaptive point budget "
+                  << "(lite=15, standard=50, detailed=200) and preserves tier-specific defaults "
+                  << "such as lite repetitions; --point-count sets a custom adaptive point budget. "
+                  << "Use only one of them." << std::endl;
+        return false;
+    }
+
+    if (!config.pauses.empty() && point_count_flag_seen) {
+        std::cerr << "error: --point-count is incompatible with --pause because manual pauses disable adaptive discovery." << std::endl;
+        return false;
+    }
+
+    if (repetitions_flag_seen && config.point_reps > 1000) {
+        std::cerr << "WARNING: High repetitions value (" << config.point_reps << ") may take a very long time. Consider using a lower value." << std::endl;
+    }
+
+    if(config.adaptive_tier == "lite" && !repetitions_flag_seen){
+        config.point_reps = 1;
+    }
+
+
+    return true;
+}
+
+void CLIParser::print_help(const char* argv0) {
+    print_usage(argv0);
+
+    std::cout << "\nBasic Options:\n";
+    std::vector<std::string> basic_opts = {"ratio", "gpu", "dry-run", "no-profile", "folder", "verbose", "multiseq", "random", "tier", "version", "help"};
+
+    auto print_options = [&](bool basic) {
+        for (const auto& spec : specs_) {
+            if ((std::find(basic_opts.begin(), basic_opts.end(), spec.long_opt) != basic_opts.end()) != basic) continue;
+            std::cout << "  " << (spec.short_opt.empty() ? "    " : "-" + spec.short_opt + ", ");
+            const std::string long_opt = "--" + spec.long_opt + (spec.has_arg ? "=" + spec.metavar : "");
+            std::cout << std::left << std::setw(35) << long_opt << " " << spec.description << std::endl;
+        }
+    };
+    print_options(true);
+
+    std::cout << "\nAdvanced Options:\n";
+    std::cout << "   Warning: These are for fine-tuning; ensure familiarity with the code\n";
+    print_options(false);
+
+    std::cout << "\nExamples:\n";
+    std::cout << "  " << argv0 << " --ratio=10,50,90\n";
+    std::cout << "  " << argv0 << " --no-profile\n";
+    std::cout << "  " << argv0 << " --dry-run\n";
+    std::cout << "  " << argv0 << " --ratio=100 --tier=lite\n";
+    std::cout << "  " << argv0 << " --gpu --ratio=0,50,100 --tier=lite\n";
+}
+
+void CLIParser::print_usage(const char* argv0) {
+    std::cout << "\n\033[1mMess - Memory Stress Benchmark\033[0m\n";
+    std::cout << "\nUsage: " << argv0 << " [options]\n";
+}
+
+bool CLIParser::expand_core_list(const std::string& s, std::vector<std::string>& out) {
+    out.clear();
+    std::stringstream ss(s);
+    std::string segment;
+    while (std::getline(ss, segment, ',')) {
+        segment = string_utils::trim(segment);
+        if (segment.empty()) continue;
+
+        int lo = 0, hi = 0;
+        if (!string_utils::parse_int_range(segment, lo, hi) || lo < 0 || hi < lo) return false;
+        for (int v = lo; v <= hi; ++v) out.push_back(std::to_string(v));
+    }
+    return !out.empty();
+}
+
+bool CLIParser::parse_flex_splits(const std::string& s, std::vector<int>& out) {
+    out.clear();
+    if (s.empty() || s.front() == ',' || s.back() == ',') return false;
+    std::stringstream input(s);
+    std::string segment;
+    auto parse_value = [](const std::string& value, int& result) {
+        const auto first = value.find_first_not_of(" \t");
+        const auto last = value.find_last_not_of(" \t");
+        if (first == std::string::npos) return false;
+        const std::string trimmed = value.substr(first, last - first + 1);
+        if (trimmed.find_first_not_of("0123456789") != std::string::npos) return false;
+        try { result = std::stoi(trimmed); } catch (...) { return false; }
+        return true;
+    };
+    while (std::getline(input, segment, ',')) {
+        const auto dash = segment.find('-');
+        int low = 0, high = 0;
+        if (dash == std::string::npos) {
+            if (!parse_value(segment, low)) return false;
+            high = low;
+        } else if (!parse_value(segment.substr(0, dash), low) ||
+                   !parse_value(segment.substr(dash + 1), high) || high < low) {
+            return false;
+        }
+        if (static_cast<int64_t>(high) - low > 65536) return false;
+        for (int64_t value = low; value <= high; ++value) {
+            const int split = static_cast<int>(value);
+            if (std::find(out.begin(), out.end(), split) == out.end()) out.push_back(split);
+        }
+    }
+    return !out.empty();
+}
+
+bool CLIParser::parse_bind(const std::string& s, std::vector<int>& out) {
+    out.clear();
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        try {
+            out.push_back(std::stoi(item));
+        } catch (...) {
+            return false;
+        }
+    }
+    return !out.empty();
+}
+
+bool CLIParser::parse_ratios(const std::string& s, std::vector<double>& out) {
+    out.clear();
+    std::stringstream ss(s);
+    std::string token;
+
+    while (std::getline(ss, token, ',')) {
+        token = string_utils::trim(token);
+
+        if (token.empty()) continue;
+
+        try {
+            double ratio = std::stod(token);
+            if (ratio < 0.0 || ratio > 100.0 || !std::isfinite(ratio)) {
+                return false;
+            }
+            out.push_back(ratio);
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    return !out.empty();
+}
+
+bool CLIParser::parse_pauses(const std::string& s, std::vector<int>& out) {
+    out.clear();
+    std::stringstream ss(s);
+    std::string token;
+
+    while (std::getline(ss, token, ',')) {
+        token = string_utils::trim(token);
+
+        if (token.empty()) continue;
+
+        try {
+            size_t consumed = 0;
+            long long val = std::stoll(token, &consumed);
+            if (consumed != token.size()) return false;
+            if (val < 0) return false;
+            if (val > std::numeric_limits<int>::max()) {
+                std::cerr << "error: pause '" << token << "' exceeds maximum ("
+                          << std::numeric_limits<int>::max() << ")" << std::endl;
+                return false;
+            }
+            out.push_back(static_cast<int>(val));
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    return !out.empty();
+}

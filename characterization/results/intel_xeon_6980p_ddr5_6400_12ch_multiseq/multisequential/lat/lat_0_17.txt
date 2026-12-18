@@ -1,0 +1,42 @@
+
+ Performance counter stats for process id '2370390':
+
+   15251184057      cycles
+   3083611      instructions
+   3072000      accesses
+   7819157      r1012
+   2899245      r2012
+   3.191675769      point_cpu_freq_ghz
+   4778425242.000000000      pointer_chase_thread_ns
+   1552.975896945      latency_direct_ns
+
+       4.805894814 seconds time elapsed
+
+
+ Performance counter stats for process id '2370390':
+
+   15420259863      cycles
+   3083666      instructions
+   3072000      accesses
+   6913957      r1012
+   2883059      r2012
+   3.191750877      point_cpu_freq_ghz
+   4831285541.000000000      pointer_chase_thread_ns
+   1570.284874840      latency_direct_ns
+
+       4.859610880 seconds time elapsed
+
+
+ Performance counter stats for process id '2370390':
+
+   15430427015      cycles
+   3083666      instructions
+   3072000      accesses
+   5545266      r1012
+   2898197      r2012
+   3.191840805      point_cpu_freq_ghz
+   4834334780.000000000      pointer_chase_thread_ns
+   1571.408176832      latency_direct_ns
+
+       4.845468571 seconds time elapsed
+

@@ -1,0 +1,195 @@
+/*
+ * Copyright (c) 2026, The Authors
+ * All rights reserved.
+ *
+ * This software is part of a blind review submission and is provided
+ * solely for review purposes, including reproducing the results of the
+ * submission. It may not be copied, modified, or distributed without
+ * the explicit permission of the authors.
+ */
+
+#ifndef MESS_GPU_RANGE_PROFILER_CUH
+#define MESS_GPU_RANGE_PROFILER_CUH
+
+#include "profiler.cuh"
+#include <cuda.h>
+#include <cupti_profiler_host.h>
+#include <cupti_profiler_target.h>
+#include <cupti_range_profiler.h>
+#include <cupti_target.h>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+class RangeProfiler : public Profiler {
+    static constexpr size_t kMaxRanges = 4;
+
+public:
+    RangeProfiler(CUcontext context, int device, const std::vector<std::string>& metrics)
+        : Profiler(metrics) {
+        for (const auto& name : names_) metrics_.push_back(name.c_str());
+
+        CUpti_Profiler_Initialize_Params initialize{CUpti_Profiler_Initialize_Params_STRUCT_SIZE};
+        CUPTI_CHECK(cuptiProfilerInitialize(&initialize));
+        initialized_ = true;
+
+        CUpti_Device_GetChipName_Params chip{CUpti_Device_GetChipName_Params_STRUCT_SIZE};
+        chip.deviceIndex = device;
+        CUPTI_CHECK(cuptiDeviceGetChipName(&chip));
+
+        CUpti_Profiler_GetCounterAvailability_Params availability{
+            CUpti_Profiler_GetCounterAvailability_Params_STRUCT_SIZE};
+        availability.ctx = context;
+        CUPTI_CHECK(cuptiProfilerGetCounterAvailability(&availability));
+        std::vector<uint8_t> availabilityImage(availability.counterAvailabilityImageSize);
+        availability.pCounterAvailabilityImage = availabilityImage.data();
+        CUPTI_CHECK(cuptiProfilerGetCounterAvailability(&availability));
+
+        CUpti_Profiler_Host_Initialize_Params host{CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
+        host.profilerType = CUPTI_PROFILER_TYPE_RANGE_PROFILER;
+        host.pChipName = chip.pChipName;
+        host.pCounterAvailabilityImage = availabilityImage.data();
+        CUPTI_CHECK(cuptiProfilerHostInitialize(&host));
+        host_ = host.pHostObject;
+
+        CUpti_Profiler_Host_ConfigAddMetrics_Params add{CUpti_Profiler_Host_ConfigAddMetrics_Params_STRUCT_SIZE};
+        add.pHostObject = host_;
+        add.ppMetricNames = metrics_.data();
+        add.numMetrics = metrics_.size();
+        CUPTI_CHECK(cuptiProfilerHostConfigAddMetrics(&add));
+
+        CUpti_Profiler_Host_GetConfigImageSize_Params size{
+            CUpti_Profiler_Host_GetConfigImageSize_Params_STRUCT_SIZE};
+        size.pHostObject = host_;
+        CUPTI_CHECK(cuptiProfilerHostGetConfigImageSize(&size));
+        config_.resize(size.configImageSize);
+        CUpti_Profiler_Host_GetConfigImage_Params image{CUpti_Profiler_Host_GetConfigImage_Params_STRUCT_SIZE};
+        image.pHostObject = host_;
+        image.pConfigImage = config_.data();
+        image.configImageSize = config_.size();
+        CUPTI_CHECK(cuptiProfilerHostGetConfigImage(&image));
+
+        CUpti_Profiler_Host_GetNumOfPasses_Params passes{CUpti_Profiler_Host_GetNumOfPasses_Params_STRUCT_SIZE};
+        passes.pConfigImage = config_.data();
+        passes.configImageSize = config_.size();
+        CUPTI_CHECK(cuptiProfilerHostGetNumOfPasses(&passes));
+        passes_ = passes.numOfPasses;
+
+        CUpti_RangeProfiler_Enable_Params enable{CUpti_RangeProfiler_Enable_Params_STRUCT_SIZE};
+        enable.ctx = context;
+        CUPTI_CHECK(cuptiRangeProfilerEnable(&enable));
+        target_ = enable.pRangeProfilerObject;
+
+        CUpti_RangeProfiler_GetCounterDataSize_Params data{
+            CUpti_RangeProfiler_GetCounterDataSize_Params_STRUCT_SIZE};
+        data.pRangeProfilerObject = target_;
+        data.pMetricNames = metrics_.data();
+        data.numMetrics = metrics_.size();
+        data.maxNumOfRanges = kMaxRanges;
+        data.maxNumRangeTreeNodes = kMaxRanges;
+        CUPTI_CHECK(cuptiRangeProfilerGetCounterDataSize(&data));
+        counterData_.resize(data.counterDataSize);
+    }
+
+    ~RangeProfiler() override {
+        if (target_) {
+            CUpti_RangeProfiler_Disable_Params disable{CUpti_RangeProfiler_Disable_Params_STRUCT_SIZE};
+            disable.pRangeProfilerObject = target_;
+            cuptiRangeProfilerDisable(&disable);
+        }
+        if (host_) {
+            CUpti_Profiler_Host_Deinitialize_Params host{CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
+            host.pHostObject = host_;
+            cuptiProfilerHostDeinitialize(&host);
+        }
+        if (initialized_) {
+            CUpti_Profiler_DeInitialize_Params deinitialize{CUpti_Profiler_DeInitialize_Params_STRUCT_SIZE};
+            cuptiProfilerDeInitialize(&deinitialize);
+        }
+    }
+
+    RangeProfiler(const RangeProfiler&) = delete;
+    RangeProfiler& operator=(const RangeProfiler&) = delete;
+
+    size_t passes() const override { return passes_; }
+
+    std::vector<double> measure(const std::function<void(size_t)>& run) override {
+        CUpti_RangeProfiler_CounterDataImage_Initialize_Params reset{
+            CUpti_RangeProfiler_CounterDataImage_Initialize_Params_STRUCT_SIZE};
+        reset.pRangeProfilerObject = target_;
+        reset.pCounterData = counterData_.data();
+        reset.counterDataSize = counterData_.size();
+        CUPTI_CHECK(cuptiRangeProfilerCounterDataImageInitialize(&reset));
+
+        CUpti_RangeProfiler_SetConfig_Params config{CUpti_RangeProfiler_SetConfig_Params_STRUCT_SIZE};
+        config.pRangeProfilerObject = target_;
+        config.pConfig = config_.data();
+        config.configSize = config_.size();
+        config.pCounterDataImage = counterData_.data();
+        config.counterDataImageSize = counterData_.size();
+        config.range = CUPTI_UserRange;
+        config.replayMode = CUPTI_UserReplay;
+        config.maxRangesPerPass = kMaxRanges;
+        config.numNestingLevels = 1;
+        config.minNestingLevel = 1;
+        config.passIndex = 0;
+        config.targetNestingLevel = 1;
+        CUPTI_CHECK(cuptiRangeProfilerSetConfig(&config));
+
+        bool submitted = false;
+        for (size_t pass = 0; !submitted; ++pass) {
+            CUpti_RangeProfiler_Start_Params start{CUpti_RangeProfiler_Start_Params_STRUCT_SIZE};
+            start.pRangeProfilerObject = target_;
+            CUPTI_CHECK(cuptiRangeProfilerStart(&start));
+            CUpti_RangeProfiler_PushRange_Params push{CUpti_RangeProfiler_PushRange_Params_STRUCT_SIZE};
+            push.pRangeProfilerObject = target_;
+            push.pRangeName = "mess";
+            CUPTI_CHECK(cuptiRangeProfilerPushRange(&push));
+            run(pass);
+            CUpti_RangeProfiler_PopRange_Params pop{CUpti_RangeProfiler_PopRange_Params_STRUCT_SIZE};
+            pop.pRangeProfilerObject = target_;
+            CUPTI_CHECK(cuptiRangeProfilerPopRange(&pop));
+            CUpti_RangeProfiler_Stop_Params stop{CUpti_RangeProfiler_Stop_Params_STRUCT_SIZE};
+            stop.pRangeProfilerObject = target_;
+            CUPTI_CHECK(cuptiRangeProfilerStop(&stop));
+            submitted = stop.isAllPassSubmitted;
+        }
+
+        CUpti_RangeProfiler_DecodeData_Params decode{CUpti_RangeProfiler_DecodeData_Params_STRUCT_SIZE};
+        decode.pRangeProfilerObject = target_;
+        CUPTI_CHECK(cuptiRangeProfilerDecodeData(&decode));
+
+        CUpti_RangeProfiler_GetCounterDataInfo_Params info{
+            CUpti_RangeProfiler_GetCounterDataInfo_Params_STRUCT_SIZE};
+        info.pCounterDataImage = counterData_.data();
+        info.counterDataImageSize = counterData_.size();
+        CUPTI_CHECK(cuptiRangeProfilerGetCounterDataInfo(&info));
+        if (info.numTotalRanges != 1)
+            throw std::runtime_error("expected one profiled range, got " + std::to_string(info.numTotalRanges));
+
+        std::vector<double> values(metrics_.size());
+        CUpti_Profiler_Host_EvaluateToGpuValues_Params evaluate{
+            CUpti_Profiler_Host_EvaluateToGpuValues_Params_STRUCT_SIZE};
+        evaluate.pHostObject = host_;
+        evaluate.pCounterDataImage = counterData_.data();
+        evaluate.counterDataImageSize = counterData_.size();
+        evaluate.ppMetricNames = metrics_.data();
+        evaluate.numMetrics = metrics_.size();
+        evaluate.rangeIndex = 0;
+        evaluate.pMetricValues = values.data();
+        CUPTI_CHECK(cuptiProfilerHostEvaluateToGpuValues(&evaluate));
+        return values;
+    }
+
+private:
+    std::vector<const char*> metrics_;
+    std::vector<uint8_t> config_;
+    std::vector<uint8_t> counterData_;
+    CUpti_Profiler_Host_Object* host_ = nullptr;
+    CUpti_RangeProfiler_Object* target_ = nullptr;
+    size_t passes_ = 0;
+    bool initialized_ = false;
+};
+
+#endif

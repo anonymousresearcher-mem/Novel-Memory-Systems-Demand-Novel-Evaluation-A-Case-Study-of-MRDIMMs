@@ -1,0 +1,42 @@
+
+ Performance counter stats for process id '258453':
+
+   2550298491      cycles
+   3079623      instructions
+   3072000      accesses
+   3541178      r1012
+   2889032      r2012
+   3.191564070      point_cpu_freq_ghz
+   799074822.000000000      pointer_chase_thread_ns
+   258.056734116      latency_direct_ns
+
+       0.806050076 seconds time elapsed
+
+
+ Performance counter stats for process id '258453':
+
+   2524573413      cycles
+   3079616      instructions
+   3072000      accesses
+   3405247      r1012
+   2883406      r2012
+   3.191522364      point_cpu_freq_ghz
+   791024823.000000000      pointer_chase_thread_ns
+   255.453457184      latency_direct_ns
+
+       0.794531444 seconds time elapsed
+
+
+ Performance counter stats for process id '258453':
+
+   2626685560      cycles
+   3079647      instructions
+   3072000      accesses
+   3333409      r1012
+   2885138      r2012
+   3.191510073      point_cpu_freq_ghz
+   823022801.000000000      pointer_chase_thread_ns
+   265.875773770      latency_direct_ns
+
+       0.827032328 seconds time elapsed
+

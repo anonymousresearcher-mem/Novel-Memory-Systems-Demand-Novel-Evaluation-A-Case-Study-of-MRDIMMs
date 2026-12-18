@@ -1,0 +1,42 @@
+
+ Performance counter stats for process id '1504333':
+
+   2968649420      cycles
+   3079751      instructions
+   3072000      accesses
+   3044219      r1012
+   2914834      r2012
+   3.191361784      point_cpu_freq_ghz
+   930214003.000000000      pointer_chase_thread_ns
+   300.782398143      latency_direct_ns
+
+       0.933141904 seconds time elapsed
+
+
+ Performance counter stats for process id '1504333':
+
+   2969349786      cycles
+   3079755      instructions
+   3072000      accesses
+   3570299      r1012
+   2890931      r2012
+   3.191002304      point_cpu_freq_ghz
+   930538277.000000000      pointer_chase_thread_ns
+   300.848286623      latency_direct_ns
+
+       0.934681318 seconds time elapsed
+
+
+ Performance counter stats for process id '1504333':
+
+   2969277518      cycles
+   3079753      instructions
+   3072000      accesses
+   3195230      r1012
+   2902691      r2012
+   3.191100685      point_cpu_freq_ghz
+   930486942.000000000      pointer_chase_thread_ns
+   300.862944033      latency_direct_ns
+
+       0.934665121 seconds time elapsed
+
